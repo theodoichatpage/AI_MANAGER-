@@ -217,6 +217,7 @@ class TelegramBridge:
             if done and not claim_first:
                 with self.lock:
                     self.s['offset'] = max(int(self.s.get('offset') or 0), uid + 1)
+                    (self.s.get('stops') or {}).pop(str(uid), None)
                     self._save()
                 self.tries.pop(uid, None)
             if not done:
@@ -261,9 +262,7 @@ class TelegramBridge:
             for t in saved:
                 self.api(self.man + '/api/automation', {'command': 'wincontrol_cancel', 'task_id': t['id']}, timeout=10, origin=True)
                 self.send('Đã yêu cầu dừng an toàn nhiệm vụ: ' + t['name'])
-            with self.lock:
-                (self.s.get('stops') or {}).pop(key, None)
-                self._save()
+            # The saved targets are forgotten in the same write that acknowledges the update (poll_once).
         else:
             try:
                 r = self.api(self.man + '/api/automation', {'command': 'wincontrol', 'text': text[:4000],
