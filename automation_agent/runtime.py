@@ -100,7 +100,7 @@ class AgentRuntime:
     t=self.store.get(tid)
     if t and t['status']=='running':t.update(status='needs_review',error='Ghi dữ liệu task thất bại giữa chừng (ổ đĩa đầy?); kiểm tra trước khi chạy tiếp');self.store.save(t)
    self.unreviewed.discard(tid)
- def lane(self,wincontrol,executor,cancel,interval):
+ def lane(self,wincontrol,interval):
   while not self.shutdown.wait(interval):
    try:
     with self.lock:
@@ -110,11 +110,12 @@ class AgentRuntime:
      self.storage_error=None
      if not candidates:continue
      task=candidates[0];self.store.claim(task['id'])
-     if wincontrol:self.wc_current=task['id'];cancel.clear()
+     if wincontrol:self.wc_current=task['id'];self.wc_cancel.clear()
      else:self.current=task['id']
    except Exception as e:
     self.storage_failed(e);continue
-   try:self.run_task(task,executor,cancel)
+   # Executors are looked up each time: they can be replaced after the lane started.
+   try:self.run_task(task,self.wc_executor if wincontrol else self.executor,self.wc_cancel if wincontrol else self.cancel)
    except Exception as e:
     # run_task already tried to mark the task for review; that write failed too.
     self.unreviewed.add(task['id']);self.storage_failed(e)
@@ -123,10 +124,10 @@ class AgentRuntime:
     else:self.current=None
  def loop(self):
   """Production lane: Studio/automation tasks, gated by enabled (Start/Pause/Stop)."""
-  self.lane(False,self.executor,self.cancel,.1)
+  self.lane(False,.1)
  def wincontrol_loop(self):
   """WinControl lane: one user task at a time, alongside production."""
-  self.lane(True,self.wc_executor,self.wc_cancel,.2)
+  self.lane(True,.2)
  def run_task(self,task,executor,cancel):
   tid=task['id']
   try:
