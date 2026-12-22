@@ -21,8 +21,8 @@ class AutoRetryTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td, patch.object(ms, 'AgentClient'):
             s = ms.AutomationService(Path(td), lambda: queue)
         s.snapshot = lambda: {'tasks': [{'id': 't', 'status': task_status}]}
-        s.calls = []; s.retry_projects = lambda pid: s.calls.append(pid); s.review_resolvable = lambda task: True
-        s.save_auto_retries = lambda: None
+        s.calls = []; s.retry_projects = lambda pid: s.calls.append(pid); s.auto_retry_safe = lambda task: True
+        s.save_auto_retries = lambda: True
         return s
 
     def test_a_timeout_is_retried_after_the_wait_and_only_twice(self):
@@ -48,7 +48,7 @@ class AutoRetryTest(unittest.TestCase):
         self.assertEqual(s.auto_retry(now=10_000), ['p'])
 
     def test_a_command_with_unknown_outcome_blocks_the_automatic_retry(self):
-        q = Queue(updated=0); s = self.service(q, 'timeout'); s.review_resolvable = lambda task: False
+        q = Queue(updated=0); s = self.service(q, 'timeout'); s.auto_retry_safe = lambda task: False
         self.assertEqual(s.auto_retry(now=10_000), []); self.assertEqual(q.retried, 0)
 
     def test_tries_survive_a_restart(self):
@@ -56,6 +56,24 @@ class AutoRetryTest(unittest.TestCase):
             a = ms.AutomationService(Path(td), lambda: None); a.auto_retries[('p', 't')] = 2; a.save_auto_retries()
             b = ms.AutomationService(Path(td), lambda: None)
         self.assertEqual(b.auto_retries, {('p', 't'): 2})
+
+    def test_no_try_when_it_cannot_be_recorded(self):
+        q = Queue(updated=0); s = self.service(q, 'failed'); s.save_auto_retries = lambda: False
+        self.assertEqual(s.auto_retry(now=10_000), []); self.assertEqual(s.auto_retries.get(('p', 't'), 0), 0)
+
+    def test_journal_rules(self):
+        import json as j
+        with tempfile.TemporaryDirectory() as td, patch.object(ms, 'AgentClient'):
+            s = ms.AutomationService(Path(td), lambda: None); (Path(td) / 'analysis').mkdir()
+            t = {'current_action': 'STUDIO_PARALLEL', 'context': {'studio_project_id': 'x', 'studio_folder': td, 'studio_run_id': 'r'}}
+            self.assertFalse(s.auto_retry_safe(t), 'a Studio step without its journal is not proven safe')
+            f = Path(td) / 'analysis' / 'manager_r.json'
+            f.write_text(j.dumps({'commands': {'a': {'state': 'accepted'}}, 'lanes': {'items': {'image:1': {'state': 'sent'}}}}), encoding='utf8')
+            self.assertTrue(s.auto_retry_safe(t))
+            f.write_text(j.dumps({'commands': {}, 'lanes': {'items': {'image:2': {'state': 'intent'}}}}), encoding='utf8')
+            self.assertFalse(s.auto_retry_safe(t), 'a lane image post with unknown outcome blocks it')
+            f.write_text(j.dumps({'commands': {'b': {'state': 'intent'}}}), encoding='utf8')
+            self.assertFalse(s.auto_retry_safe(t))
 
 
 if __name__ == '__main__':

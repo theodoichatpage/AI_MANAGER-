@@ -182,7 +182,19 @@ class AutomationService:
   try:
    self.home.mkdir(parents=True,exist_ok=True);tmp=self.home/'auto_retry.tmp'
    tmp.write_text(json.dumps({'|'.join(k):v for k,v in self.auto_retries.items()}),encoding='utf8');tmp.replace(self.home/'auto_retry.json')
-  except OSError:pass
+   return True
+  except OSError:return False
+ def auto_retry_safe(self,task):
+  """Stricter than review_resolvable: a Studio step needs its journal, and no command, including the parallel
+  lanes' part/image/rewrite posts, may have an unknown outcome."""
+  c=task.get('context',{})
+  if not c.get('studio_project_id') or not c.get('studio_folder') or not c.get('studio_run_id'):return False
+  path=Path(c['studio_folder'])/'analysis'/('manager_'+c['studio_run_id']+'.json')
+  if not str(task.get('current_action','')).startswith('STUDIO_'):return not path.exists()
+  try:journal=json.loads(path.read_text(encoding='utf8'))
+  except (OSError,ValueError):return False
+  pending=list((journal.get('commands') or {}).values())+list(((journal.get('lanes') or {}).get('items') or {}).values())
+  return not any(isinstance(v,dict) and v.get('state')=='intent' for v in pending)
  def auto_retry(self,now=None):
   """A run that failed for a passing reason (timeout, lost tab, Studio busy) is put back in the queue by itself,
   at most AUTO_RETRY_MAX times per workflow and AUTO_RETRY_AFTER seconds after it failed. A run whose last step has
@@ -201,9 +213,11 @@ class AutomationService:
    if not t or t.get('status') not in ('failed','timeout'):continue
    # Only when the Studio journal proves no command has an unknown outcome (the same proof Retry needs for a
    # reviewed run); otherwise a retry could re-send a POST Studio may already have received.
-   if not self.review_resolvable(t):continue
-   self.retry_projects(p['id']);q.retry_errors(p['id'])
-   self.auto_retries[key]=self.auto_retries.get(key,0)+1;self.save_auto_retries();done.append(p['id'])
+   if not self.auto_retry_safe(t):continue
+   # The try is written down before it is made: if it cannot be recorded, no automatic try happens.
+   self.auto_retries[key]=self.auto_retries.get(key,0)+1
+   if not self.save_auto_retries():self.auto_retries[key]-=1;continue
+   self.retry_projects(p['id']);q.retry_errors(p['id']);done.append(p['id'])
   return done
  def retry_projects(self,pid=None):
   q=self.queue_getter();tasks={t['id']:t for t in self.snapshot().get('tasks',[])}
