@@ -1,13 +1,16 @@
 """Thin integration layer. Dashboard handlers never execute Windows UI calls."""
-import json,re,threading
+import json,re,threading,time
 from pathlib import Path
 from .agent_client import AgentClient
 from .queue_bridge import QueueBridge
 from .workflows import workflow
 
+AUTO_RETRY_MAX=2     # automatic retries of one workflow after a passing failure; then the user decides
+AUTO_RETRY_AFTER=120  # seconds to wait first (a tab reloads, Studio or ChatGPT recovers)
+
 class AutomationService:
  def __init__(self,home,queue_getter):
-  self.home=Path(home);self.queue_getter=queue_getter;self.client=AgentClient(self.home);self.client.start_supervisor();self.bridge=None;self.wincontrol_lock=threading.Lock()
+  self.home=Path(home);self.queue_getter=queue_getter;self.client=AgentClient(self.home);self.client.start_supervisor();self.bridge=None;self.wincontrol_lock=threading.Lock();self.auto_retries={}
  def ensure_bridge(self):
   if self.bridge is None:self.bridge=QueueBridge(self.queue_getter(),self.client)
  def reset_bridge(self):
@@ -171,6 +174,25 @@ class AutomationService:
    else:self.client.request('/start',{})
    return result
   raise ValueError('Lệnh Automation không hợp lệ')
+ def auto_retry(self,now=None):
+  """A run that failed for a passing reason (timeout, lost tab, Studio busy) is put back in the queue by itself,
+  at most AUTO_RETRY_MAX times per workflow and AUTO_RETRY_AFTER seconds after it failed. A run whose last step has
+  an unknown outcome (needs_review) is never retried here: that stays the user's call. Returns the projects retried."""
+  import datetime
+  now=time.time() if now is None else now;q=self.queue_getter();tasks=None;done=[]
+  for p in q.list():
+   if p['status']!='failed' or p.get('execution_mode')!='automation' or not p.get('automation_task_id'):continue
+   key=(p['id'],p['automation_task_id'])
+   if self.auto_retries.get(key,0)>=AUTO_RETRY_MAX:continue
+   try:failed_at=datetime.datetime.fromisoformat(str(p.get('updated_at'))).timestamp()
+   except ValueError:continue
+   if now-failed_at<AUTO_RETRY_AFTER:continue
+   if tasks is None:tasks={t['id']:t for t in self.snapshot().get('tasks',[])}
+   t=tasks.get(p['automation_task_id'])
+   if not t or t.get('status') not in ('failed','timeout'):continue
+   self.auto_retries[key]=self.auto_retries.get(key,0)+1
+   self.retry_projects(p['id']);q.retry_errors(p['id']);done.append(p['id'])
+  return done
  def retry_projects(self,pid=None):
   q=self.queue_getter();tasks={t['id']:t for t in self.snapshot().get('tasks',[])}
   for p in q.list():

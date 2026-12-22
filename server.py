@@ -639,6 +639,13 @@ if __name__=='__main__':
             if not engine_up(): print(start_transcript_engine({},time.time()),flush=True)
         except Exception as exc: print('Transcript Engine:',exc,flush=True)
     threading.Thread(target=transcript_engine,daemon=True).start()
+    def auto_retry():
+        # A failed run with a passing cause goes back in the queue by itself (see AutomationService.auto_retry).
+        while not STUDIO_STOP.wait(30):
+            try:
+                with LOCK: automation().auto_retry()
+            except Exception as exc: print('Tự chạy lại:',exc,flush=True)
+    threading.Thread(target=auto_retry,daemon=True).start()
     def open_dashboard():
         deadline=time.monotonic()+15
         while sys.platform=='win32' and not service.snapshot().get('online') and time.monotonic()<deadline:time.sleep(.2)
