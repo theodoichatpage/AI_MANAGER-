@@ -65,11 +65,14 @@ if (-not $listener) { throw 'Manager listener is missing; refusing.' }
 $cmd = (Get-CimInstance Win32_Process -Filter "ProcessId=$($listener.OwningProcess)").CommandLine
 if ($cmd -notmatch [regex]::Escape((Join-Path $Prod 'server.py')) -and $cmd -notmatch 'server\.py') { throw "Port 8765 is not this MAN: $cmd" }
 # A stopped task can keep an old in_flight flag (kept on purpose for review); only running/waiting work blocks a restart.
-$active = @($before.automation.tasks | Where-Object { $_.status -in @('running','waiting') })
-$runningQueue = @($before.queue | Where-Object { $_.status -eq 'running' })
-if ($before.automation.current_task -or $active.Count -or $runningQueue.Count) {
-  throw "Active work (tasks: $(@($active.id) -join ','); queue: $(@($runningQueue.name) -join ',')); refusing restart. Pause production at a safe point first."
+function Assert-Idle($state) {
+  $active = @($state.automation.tasks | Where-Object { $_.status -in @('running','waiting') })
+  $runningQueue = @($state.queue | Where-Object { $_.status -eq 'running' })
+  if ($state.automation.current_task -or $state.automation.wincontrol_task -or $active.Count -or $runningQueue.Count) {
+    throw "Active work (tasks: $(@($active.id) -join ','); queue: $(@($runningQueue.name) -join ',')); refusing restart. Pause production at a safe point first."
+  }
 }
+Assert-Idle $before
 
 # 2. Prod checkout: only untracked files and tracked .pyc may differ; the branch must fast-forward.
 $dirty = @(Invoke-Git status --porcelain --untracked-files=no | Where-Object { $_ -notmatch '\.pyc$' })
@@ -83,9 +86,13 @@ $beforeView = Get-CheckpointView $before
 $beforeView | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $receipts 'before.json') -Encoding utf8
 [ordered]@{ owner=$Owner; branch=$Branch; from=$old; to=$new; files=@(Invoke-Git diff --name-only $old $new) } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $receipts 'plan.json') -Encoding utf8
 
-$moved = $false
+$moved = $false; $stopped = $false
 try {
   Invoke-Git merge --ff-only $new | Out-Null; $moved = $true
+  # Work can start between the first check and now (a queued project, an automatic retry): look again right before
+  # stopping MAN; if it is busy, only the code is rolled back and the running MAN is left alone.
+  Assert-Idle (Invoke-RestMethod 'http://127.0.0.1:8765/api/state' -TimeoutSec 10)
+  $stopped = $true
   Stop-Manager
   $after = Start-Manager
   $left = $beforeView | ConvertTo-Json -Depth 8 -Compress
@@ -102,10 +109,12 @@ catch {
   $failure = $_.Exception.Message
   Set-Content -LiteralPath (Join-Path $receipts 'failure.txt') -Value $failure -Encoding utf8
   if ($moved) {
-    Stop-Manager
+    if ($stopped) { Stop-Manager }
     # Controlled rollback of this deploy only: --keep refuses if it would drop local changes.
     Invoke-Git reset --keep $old | Out-Null
-    try { $null = Start-Manager } catch { throw "Deploy failed ($failure); code rolled back to $old but Manager restart failed: $($_.Exception.Message)" }
+    if ($stopped) {
+      try { $null = Start-Manager } catch { throw "Deploy failed ($failure); code rolled back to $old but Manager restart failed: $($_.Exception.Message)" }
+    }
   }
   throw "Deploy failed and was rolled back to ${old}: $failure"
 }
