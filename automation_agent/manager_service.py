@@ -10,7 +10,7 @@ AUTO_RETRY_AFTER=120  # seconds to wait first (a tab reloads, Studio or ChatGPT 
 
 class AutomationService:
  def __init__(self,home,queue_getter):
-  self.home=Path(home);self.queue_getter=queue_getter;self.client=AgentClient(self.home);self.client.start_supervisor();self.bridge=None;self.wincontrol_lock=threading.Lock();self.auto_retries={}
+  self.home=Path(home);self.queue_getter=queue_getter;self.client=AgentClient(self.home);self.client.start_supervisor();self.bridge=None;self.wincontrol_lock=threading.Lock();self.auto_retries=self.load_auto_retries()
  def ensure_bridge(self):
   if self.bridge is None:self.bridge=QueueBridge(self.queue_getter(),self.client)
  def reset_bridge(self):
@@ -174,6 +174,15 @@ class AutomationService:
    else:self.client.request('/start',{})
    return result
   raise ValueError('Lệnh Automation không hợp lệ')
+ def load_auto_retries(self):
+  try:return {tuple(k.split('|',1)):int(v) for k,v in json.loads((self.home/'auto_retry.json').read_text(encoding='utf8')).items()}
+  except (OSError,ValueError,AttributeError):return {}
+ def save_auto_retries(self):
+  # Kept on disk so a MAN restart does not grant a workflow new automatic tries.
+  try:
+   self.home.mkdir(parents=True,exist_ok=True);tmp=self.home/'auto_retry.tmp'
+   tmp.write_text(json.dumps({'|'.join(k):v for k,v in self.auto_retries.items()}),encoding='utf8');tmp.replace(self.home/'auto_retry.json')
+  except OSError:pass
  def auto_retry(self,now=None):
   """A run that failed for a passing reason (timeout, lost tab, Studio busy) is put back in the queue by itself,
   at most AUTO_RETRY_MAX times per workflow and AUTO_RETRY_AFTER seconds after it failed. A run whose last step has
@@ -190,8 +199,11 @@ class AutomationService:
    if tasks is None:tasks={t['id']:t for t in self.snapshot().get('tasks',[])}
    t=tasks.get(p['automation_task_id'])
    if not t or t.get('status') not in ('failed','timeout'):continue
-   self.auto_retries[key]=self.auto_retries.get(key,0)+1
-   self.retry_projects(p['id']);q.retry_errors(p['id']);done.append(p['id'])
+   # Only when the Studio journal proves no command has an unknown outcome (the same proof Retry needs for a
+   # reviewed run); otherwise a retry could re-send a POST Studio may already have received.
+   if not self.review_resolvable(t):continue
+   self.retry_projects(p['id']);q.retry_errors(p['id'])
+   self.auto_retries[key]=self.auto_retries.get(key,0)+1;self.save_auto_retries();done.append(p['id'])
   return done
  def retry_projects(self,pid=None):
   q=self.queue_getter();tasks={t['id']:t for t in self.snapshot().get('tasks',[])}

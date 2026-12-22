@@ -21,7 +21,8 @@ class AutoRetryTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td, patch.object(ms, 'AgentClient'):
             s = ms.AutomationService(Path(td), lambda: queue)
         s.snapshot = lambda: {'tasks': [{'id': 't', 'status': task_status}]}
-        s.calls = []; s.retry_projects = lambda pid: s.calls.append(pid)
+        s.calls = []; s.retry_projects = lambda pid: s.calls.append(pid); s.review_resolvable = lambda task: True
+        s.save_auto_retries = lambda: None
         return s
 
     def test_a_timeout_is_retried_after_the_wait_and_only_twice(self):
@@ -45,6 +46,16 @@ class AutoRetryTest(unittest.TestCase):
         self.assertEqual(s.auto_retry(now=10_000), [])
         q.p['automation_task_id'] = 't2'; s.snapshot = lambda: {'tasks': [{'id': 't2', 'status': 'failed'}]}
         self.assertEqual(s.auto_retry(now=10_000), ['p'])
+
+    def test_a_command_with_unknown_outcome_blocks_the_automatic_retry(self):
+        q = Queue(updated=0); s = self.service(q, 'timeout'); s.review_resolvable = lambda task: False
+        self.assertEqual(s.auto_retry(now=10_000), []); self.assertEqual(q.retried, 0)
+
+    def test_tries_survive_a_restart(self):
+        with tempfile.TemporaryDirectory() as td, patch.object(ms, 'AgentClient'):
+            a = ms.AutomationService(Path(td), lambda: None); a.auto_retries[('p', 't')] = 2; a.save_auto_retries()
+            b = ms.AutomationService(Path(td), lambda: None)
+        self.assertEqual(b.auto_retries, {('p', 't'): 2})
 
 
 if __name__ == '__main__':

@@ -66,6 +66,10 @@ $cmd = (Get-CimInstance Win32_Process -Filter "ProcessId=$($listener.OwningProce
 if ($cmd -notmatch [regex]::Escape((Join-Path $Prod 'server.py')) -and $cmd -notmatch 'server\.py') { throw "Port 8765 is not this MAN: $cmd" }
 # A stopped task can keep an old in_flight flag (kept on purpose for review); only running/waiting work blocks a restart.
 function Assert-Idle($state) {
+  # Idle must be proven: an Agent that is offline or cannot read its task database answers with no tasks.
+  $a = $state.automation
+  if (-not $a -or -not $a.online -or $null -eq $a.tasks) { throw 'Agent state is missing or offline; cannot prove MAN is idle; refusing restart.' }
+  if ($a.storage_error -or $a.bridge_error) { throw "Manager cannot read/write its data ($((@($a.storage_error.error,$a.bridge_error.error) | Where-Object { $_ }) -join '; ')); refusing restart." }
   $active = @($state.automation.tasks | Where-Object { $_.status -in @('running','waiting') })
   $runningQueue = @($state.queue | Where-Object { $_.status -eq 'running' })
   if ($state.automation.current_task -or $state.automation.wincontrol_task -or $active.Count -or $runningQueue.Count) {

@@ -136,6 +136,34 @@ class TelegramBridgeTests(unittest.TestCase):
         self.assertIn('Chưa thực hiện được lệnh vừa gửi', self.api.sent[0])
         self.b.poll_once(); self.assertEqual(len(self.api.sent), 1, 'the update is acknowledged once answered')
 
+    def test_free_text_lost_in_a_crash_is_delivered_again_once(self):
+        self.pair()
+        real = self.api.__call__; calls = []
+        def flaky(url, body=None, timeout=10, origin=False):
+            if url.endswith('/api/automation') and not calls: calls.append(1); raise ConnectionError('MAN đang khởi động lại')
+            return real(url, body, timeout, origin)
+        self.api.updates.append(msg(12, 'Mở Notepad'))
+        with patch.object(self.b, 'api', flaky):
+            with self.assertRaises(ConnectionError): self.b.poll_once()
+        self.assertEqual(self.api.posts, []); self.b.poll_once()
+        self.assertEqual(len(self.api.posts), 1); self.assertEqual(self.api.posts[0]['request_id'], 'tg-12')
+        self.b.poll_once(); self.assertEqual(len(self.api.posts), 1)
+
+    def test_stop_is_never_handled_twice(self):
+        self.pair()
+        self.api.state['automation']['tasks'] = [{'id': 'w1', 'status': 'running', 'context': {'wincontrol_task': True}}]
+        self.api.updates.append(msg(13, '/stop')); self.b.poll_once()
+        self.api.state['automation']['tasks'] = [{'id': 'w2', 'status': 'running', 'context': {'wincontrol_task': True}}]
+        tb.TelegramBridge(self.tmp.name, api=self.api, clock=lambda: self.now).poll_once()
+        self.assertEqual([p['task_id'] for p in self.api.posts], ['w1'], 'a newer task is not cancelled by a repeat')
+
+    def test_waiting_notices_are_dropped_when_unpaired(self):
+        self.pair(); self.b.report_once()
+        with self.b.lock: self.b.s['outbox'] = [{'chat': OWNER, 'text': 'Dự án riêng tư'}]
+        self.b.unpair(); self.assertEqual(self.b.s['outbox'], [])
+        with self.b.lock: self.b.s.update(chat_id=STRANGER, user_id=STRANGER, outbox=[{'chat': OWNER, 'text': 'Dự án riêng tư'}])
+        self.b.report_once(); self.assertNotIn('Dự án riêng tư', self.api.sent)
+
 
 if __name__ == '__main__':
     unittest.main()

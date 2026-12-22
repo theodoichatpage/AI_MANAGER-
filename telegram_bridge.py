@@ -92,6 +92,7 @@ class TelegramBridge:
         self.clock = clock
         self.rng = rng or random.SystemRandom()
         self.lock = threading.Lock()
+        self.tries = {}  # update_id -> failed attempts of a free-text message
         self.token = ''
         self.error = ''
         self.last_poll = None
@@ -146,7 +147,7 @@ class TelegramBridge:
 
     def unpair(self):
         with self.lock:
-            self.s.update(user_id=None, chat_id=None, pair_code=None, pair_until=0)
+            self.s.update(user_id=None, chat_id=None, pair_code=None, pair_until=0, outbox=[])
             self._save()
         return self.snapshot()
 
@@ -157,7 +158,7 @@ class TelegramBridge:
             pass
         with self.lock:
             self.token = ''
-            self.s.update(user_id=None, chat_id=None, pair_code=None, pair_until=0)
+            self.s.update(user_id=None, chat_id=None, pair_code=None, pair_until=0, outbox=[])
             self._save()
         return self.snapshot()
 
@@ -183,23 +184,36 @@ class TelegramBridge:
             uid = update.get('update_id')
             if type(uid) is not int:
                 continue
+            text = str((update.get('message') or {}).get('text') or '').strip()
+            # Commands (/stop, /status, /pair) are claimed before they run, so a repeat can never act on a task that
+            # started since. Free text goes to WinControl, which drops a repeat by its request id (tg-<update_id>):
+            # it is acknowledged only after it was handled, so a MAN stop in the middle does not lose it (3 tries).
+            claim_first = text.startswith('/')
             with self.lock:
                 if uid < int(self.s.get('offset') or 0):
                     continue
-            # The offset is stored only after the message was handled: if MAN stops in the middle, Telegram
-            # delivers it again and WinControl drops the repeat by its request id (tg-<update_id>).
+                if claim_first:
+                    self.s['offset'] = uid + 1
+                    self._save()
+            done = True; failure = None
             try:
                 self.handle(update)
             except Exception as exc:  # one bad message must not stop the bridge, and the sender hears about it
-                self.error = str(exc)[:200]
-                try:
-                    self.send('Chưa thực hiện được lệnh vừa gửi: ' + str(exc)[:300])
-                except Exception:
-                    pass
-            finally:
+                self.error = str(exc)[:200]; failure = exc
+                self.tries[uid] = self.tries.get(uid, 0) + 1
+                done = claim_first or self.tries[uid] >= 3
+                if done:
+                    try:
+                        self.send('Chưa thực hiện được lệnh vừa gửi: ' + str(exc)[:300])
+                    except Exception:
+                        pass
+            if done and not claim_first:
                 with self.lock:
                     self.s['offset'] = max(int(self.s.get('offset') or 0), uid + 1)
                     self._save()
+                self.tries.pop(uid, None)
+            if not done:
+                raise failure  # the bridge waits 10 s before the next try; later updates wait, keeping their order
 
     def handle(self, update):
         msg = update.get('message') or {}
@@ -293,16 +307,19 @@ class TelegramBridge:
         # Notices are queued before sending, so one that fails (network, Telegram down) is sent next time, not lost.
         state = self.api(self.man + '/api/state', None, timeout=10)
         with self.lock:
-            self.s['outbox'] = ((self.s.get('outbox') or []) + self.events(state))[-OUTBOX_MAX:]
+            chat = self.s.get('chat_id')
+            self.s['outbox'] = ((self.s.get('outbox') or []) + [{'chat': chat, 'text': t} for t in self.events(state)])[-OUTBOX_MAX:]
             self._save()
         while True:
             with self.lock:
                 if not self.s.get('outbox'):
                     return
-                text = self.s['outbox'][0]
-            self.send(text)
+                item = self.s['outbox'][0]
+            # A notice is only for the chat it was written for: after unpairing or pairing another account it is dropped.
+            if isinstance(item, dict) and item.get('chat') == self.s.get('chat_id'):
+                self.send(item.get('text'))
             with self.lock:
-                if self.s.get('outbox') and self.s['outbox'][0] == text:
+                if self.s.get('outbox') and self.s['outbox'][0] == item:
                     self.s['outbox'].pop(0)
                 self._save()
 
