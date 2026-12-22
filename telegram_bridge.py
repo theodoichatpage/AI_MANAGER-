@@ -188,13 +188,20 @@ class TelegramBridge:
             # Commands (/stop, /status, /pair) are claimed before they run, so a repeat can never act on a task that
             # started since. Free text goes to WinControl, which drops a repeat by its request id (tg-<update_id>):
             # it is acknowledged only after it was handled, so a MAN stop in the middle does not lose it (3 tries).
-            claim_first = text.startswith('/')
+            # /stop is acknowledged after it ran, like free text: its targets are written down before the first
+            # cancel, so a repeat cancels exactly those tasks, never one that started since.
+            claim_first = text.startswith('/') and text.split()[0].split('@')[0].lower() != '/stop'
             with self.lock:
                 if uid < int(self.s.get('offset') or 0):
                     continue
                 if claim_first:
+                    old = self.s.get('offset')
                     self.s['offset'] = uid + 1
-                    self._save()
+                    try:
+                        self._save()
+                    except Exception:
+                        self.s['offset'] = old  # not recorded: the update stays unhandled and comes again
+                        raise
             done = True; failure = None
             try:
                 self.handle(update)
@@ -238,14 +245,25 @@ class TelegramBridge:
         elif cmd == '/status':
             self.send(status_text(self.api(self.man + '/api/state', None, timeout=10)))
         elif cmd == '/stop':
-            state = self.api(self.man + '/api/state', None, timeout=10)
-            running = [t for t in (state.get('automation') or {}).get('tasks') or []
-                       if (t.get('context') or {}).get('wincontrol_task') and t.get('status') in ('running', 'waiting')]
-            if not running:
+            key = str(update.get('update_id'))
+            with self.lock:
+                saved = (self.s.get('stops') or {}).get(key)
+            if saved is None:
+                state = self.api(self.man + '/api/state', None, timeout=10)
+                saved = [{'id': t['id'], 'name': str((t.get('context') or {}).get('wincontrol_command') or t['id'])[:200]}
+                         for t in (state.get('automation') or {}).get('tasks') or []
+                         if (t.get('context') or {}).get('wincontrol_task') and t.get('status') in ('running', 'waiting')]
+                with self.lock:
+                    self.s.setdefault('stops', {})[key] = saved
+                    self._save()
+            if not saved:
                 self.send('Không có nhiệm vụ WinControl đang chạy.')
-            for t in running:
+            for t in saved:
                 self.api(self.man + '/api/automation', {'command': 'wincontrol_cancel', 'task_id': t['id']}, timeout=10, origin=True)
-                self.send('Đã yêu cầu dừng an toàn nhiệm vụ: ' + str((t.get('context') or {}).get('wincontrol_command') or t['id'])[:200])
+                self.send('Đã yêu cầu dừng an toàn nhiệm vụ: ' + t['name'])
+            with self.lock:
+                (self.s.get('stops') or {}).pop(key, None)
+                self._save()
         else:
             try:
                 r = self.api(self.man + '/api/automation', {'command': 'wincontrol', 'text': text[:4000],

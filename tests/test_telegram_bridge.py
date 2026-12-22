@@ -164,6 +164,20 @@ class TelegramBridgeTests(unittest.TestCase):
         with self.b.lock: self.b.s.update(chat_id=STRANGER, user_id=STRANGER, outbox=[{'chat': OWNER, 'text': 'Dự án riêng tư'}])
         self.b.report_once(); self.assertNotIn('Dự án riêng tư', self.api.sent)
 
+    def test_stop_interrupted_midway_cancels_the_same_tasks_again(self):
+        self.pair()
+        self.api.state['automation']['tasks'] = [{'id': 'w1', 'status': 'running', 'context': {'wincontrol_task': True}}]
+        real = self.api.__call__
+        def dies(url, body=None, timeout=10, origin=False):
+            if url.endswith('/api/automation'): raise ConnectionError('MAN tắt giữa chừng')
+            return real(url, body, timeout, origin)
+        self.api.updates.append(msg(14, '/stop'))
+        with patch.object(self.b, 'api', dies):
+            with self.assertRaises(ConnectionError): self.b.poll_once()
+        self.api.state['automation']['tasks'] = [{'id': 'w2', 'status': 'running', 'context': {'wincontrol_task': True}}]
+        tb.TelegramBridge(self.tmp.name, api=self.api, clock=lambda: self.now).poll_once()
+        self.assertEqual([p['task_id'] for p in self.api.posts], ['w1'], 'the stop is not lost and never hits the newer task')
+
 
 if __name__ == '__main__':
     unittest.main()
