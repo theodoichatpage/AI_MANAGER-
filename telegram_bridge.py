@@ -13,6 +13,7 @@ from pathlib import Path
 TOKEN = re.compile(r'[0-9]{5,20}:[A-Za-z0-9_-]{30,100}')
 PAIR_TTL = 900          # a pairing code works for 15 minutes
 POLL_WAIT = 20          # Telegram long poll
+OUTBOX_MAX = 50         # notices kept for a later try while Telegram cannot be reached
 MAN = 'http://127.0.0.1:8765'
 ORIGIN = 'http://127.0.0.1:8765'
 TERMINAL = ('completed', 'needs_review', 'failed', 'stopped')
@@ -182,16 +183,23 @@ class TelegramBridge:
             uid = update.get('update_id')
             if type(uid) is not int:
                 continue
-            # Claim first: an update is never handled twice, even if MAN stops in the middle.
             with self.lock:
                 if uid < int(self.s.get('offset') or 0):
                     continue
-                self.s['offset'] = uid + 1
-                self._save()
+            # The offset is stored only after the message was handled: if MAN stops in the middle, Telegram
+            # delivers it again and WinControl drops the repeat by its request id (tg-<update_id>).
             try:
                 self.handle(update)
-            except Exception as exc:  # one bad message must not stop the bridge
+            except Exception as exc:  # one bad message must not stop the bridge, and the sender hears about it
                 self.error = str(exc)[:200]
+                try:
+                    self.send('Chưa thực hiện được lệnh vừa gửi: ' + str(exc)[:300])
+                except Exception:
+                    pass
+            finally:
+                with self.lock:
+                    self.s['offset'] = max(int(self.s.get('offset') or 0), uid + 1)
+                    self._save()
 
     def handle(self, update):
         msg = update.get('message') or {}
@@ -268,7 +276,7 @@ class TelegramBridge:
             bad = value in ('lost', 'error', 'extension_lost')
             if seen.get(key) != bad:
                 if key in seen:
-                    out.append(('%s mất kết nối (%s).' if bad else '%s đã kết nối lại.') % (name.capitalize(), value))
+                    out.append('%s mất kết nối (%s).' % (name.capitalize(), value) if bad else '%s đã kết nối lại.' % name.capitalize())
                 seen[key] = bad
         if len(seen) > 400:  # keep the file small: forget the oldest finished tasks
             for k in [k for k in seen if k.startswith('wc:')][:len(seen) - 400]:
@@ -282,8 +290,21 @@ class TelegramBridge:
     def report_once(self):
         if not (self.token and self.s.get('chat_id')):
             return
-        for text in self.events(self.api(self.man + '/api/state', None, timeout=10)):
+        # Notices are queued before sending, so one that fails (network, Telegram down) is sent next time, not lost.
+        state = self.api(self.man + '/api/state', None, timeout=10)
+        with self.lock:
+            self.s['outbox'] = ((self.s.get('outbox') or []) + self.events(state))[-OUTBOX_MAX:]
+            self._save()
+        while True:
+            with self.lock:
+                if not self.s.get('outbox'):
+                    return
+                text = self.s['outbox'][0]
             self.send(text)
+            with self.lock:
+                if self.s.get('outbox') and self.s['outbox'][0] == text:
+                    self.s['outbox'].pop(0)
+                self._save()
 
     def run(self, stop):
         while not stop.is_set():

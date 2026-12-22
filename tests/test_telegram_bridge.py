@@ -102,6 +102,40 @@ class TelegramBridgeTests(unittest.TestCase):
         self.assertIn('Đã tạm dừng và xác nhận', self.api.sent[0] + self.api.sent[1])
         self.assertIn('running → paused', self.api.sent[0] + self.api.sent[1])
 
+    def test_lost_and_reconnected_links_are_reported(self):
+        self.pair(); self.b.report_once()
+        self.api.state['studio']['status'] = 'lost'; self.api.state['extension']['status'] = 'extension_lost'; self.b.report_once()
+        self.api.state['studio']['status'] = 'connected'; self.api.state['extension']['status'] = 'responding'; self.b.report_once()
+        self.assertEqual(self.api.sent, ['Studio mất kết nối (lost).', 'Extension mất kết nối (extension_lost).',
+                                         'Studio đã kết nối lại.', 'Extension đã kết nối lại.'])
+        self.assertIsNone(self.b.snapshot()['error'])
+
+    def test_a_notice_that_cannot_be_sent_goes_out_next_time(self):
+        self.pair(); self.b.report_once()
+        self.api.state['queue'] = [{'id': 'q', 'name': 'Lê Lợi', 'status': 'running'}]; self.b.report_once()
+        self.api.state['queue'][0]['status'] = 'completed'
+        real = self.api.__call__
+        def down(url, body=None, timeout=10, origin=False):
+            if url.endswith('/sendMessage'): raise RuntimeError('mạng lỗi')
+            return real(url, body, timeout, origin)
+        with patch.object(self.b, 'api', down):
+            with self.assertRaises(RuntimeError): self.b.report_once()
+        self.assertEqual(self.api.sent, [])
+        self.b.report_once()
+        self.assertEqual(len(self.api.sent), 1); self.assertIn('running → completed', self.api.sent[0])
+        self.b.report_once(); self.assertEqual(len(self.api.sent), 1, 'sent once')
+
+    def test_a_command_that_fails_is_answered_and_not_retried_forever(self):
+        self.pair()
+        real = self.api.__call__
+        def broken(url, body=None, timeout=10, origin=False):
+            if url.endswith('/api/state'): raise ValueError('MAN trả dữ liệu hỏng')
+            return real(url, body, timeout, origin)
+        self.api.updates.append(msg(9, '/status'))
+        with patch.object(self.b, 'api', broken): self.b.poll_once()
+        self.assertIn('Chưa thực hiện được lệnh vừa gửi', self.api.sent[0])
+        self.b.poll_once(); self.assertEqual(len(self.api.sent), 1, 'the update is acknowledged once answered')
+
 
 if __name__ == '__main__':
     unittest.main()
