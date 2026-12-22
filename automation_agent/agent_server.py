@@ -20,7 +20,7 @@ class AgentHandler(BaseHTTPRequestHandler):
  def do_GET(self):
   if not self.authorized():return self.reply(403,{'error':'Forbidden'})
   r=self.server.runtime
-  if self.path=='/state':return self.reply(200,{'online':True,'agent_identity':self.server.agent_identity,'windows_api_contract':self.server.api_contract,'windows':sys.platform=='win32','pid':os.getpid(),'uptime':time.time()-self.server.started,'current_task':r.current,'wincontrol_task':r.wc_current,'enabled':r.enabled,'tasks':r.store.list(),'logs':r.store.logs()})
+  if self.path=='/state':return self.reply(200,{'online':True,'agent_identity':self.server.agent_identity,'windows_api_contract':self.server.api_contract,'windows':sys.platform=='win32','pid':os.getpid(),'uptime':time.time()-self.server.started,'current_task':r.current,'wincontrol_task':r.wc_current,'enabled':r.enabled,'storage_error':r.storage_error,**r.history()})
   self.reply(404,{'error':'Not found'})
  def do_POST(self):
   if not self.authorized():return self.reply(403,{'error':'Forbidden'})

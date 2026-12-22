@@ -6,6 +6,7 @@ from .automation_log import AutomationLog
 def may_recover(action,result,count):
  return action['action'] not in UNSAFE and result.get('error_code')=='WINDOW_LOST' and count<3
 
+STORAGE_RETRY=5  # seconds between tries while the task database cannot be written (e.g. disk full)
 SLOW_GRACE=900  # seconds of consecutive slow Studio rounds before the run stops for review
 
 def slow_round(action,result,task):
@@ -20,6 +21,9 @@ class AgentRuntime:
   # WinControl has its own lane in this same Agent: its own executor, cancel flag and current task, so a user task
   # runs while a Studio production task runs, and stopping one never cancels the other.
   self.wc_executor=ActionExecutor(home,settings);self.wc_cancel=threading.Event();self.wc_current=None
+  # The task database can fail (disk full): the lanes keep running, report it, and mark the interrupted task for
+  # review once the database can be written again, instead of the worker thread dying while /state says online.
+  self.storage_error=None;self.unreviewed=set()
   self.thread=threading.Thread(target=self.loop,daemon=True);self.thread.start()
   self.wc_thread=threading.Thread(target=self.wincontrol_loop,daemon=True);self.wc_thread.start()
  def start(self):
@@ -81,25 +85,48 @@ class AgentRuntime:
    for stage,record in list(ledger.data['tasks'].items()):
     for key,row in list(record['subtasks'].items()):
      if row['status'] not in ('COMPLETED','SKIPPED','ERROR'):ledger.update(stage,key,status)
+ def history(self):
+  """Tasks and logs for /state; while the database cannot be read the Agent still answers, with the error."""
+  try:return {'tasks':self.store.list(),'logs':self.store.logs()}
+  except Exception as e:
+   self.storage_error={'error':str(e)[:300],'at':time.time()};return {'tasks':[],'logs':[]}
+ def storage_failed(self,exc):
+  self.storage_error={'error':str(exc)[:300],'at':time.time()}
+  self.shutdown.wait(STORAGE_RETRY)
+ def review_unfinished(self):
+  """Tasks a storage error interrupted: marked for review (never re-run blindly) once the database works again."""
+  for tid in list(self.unreviewed):
+   with self.store.lock,self.store.db:
+    t=self.store.get(tid)
+    if t and t['status']=='running':t.update(status='needs_review',error='Ghi dữ liệu task thất bại giữa chừng (ổ đĩa đầy?); kiểm tra trước khi chạy tiếp');self.store.save(t)
+   self.unreviewed.discard(tid)
+ def lane(self,wincontrol,executor,cancel,interval):
+  while not self.shutdown.wait(interval):
+   try:
+    with self.lock:
+     self.review_unfinished()
+     if not wincontrol and not self.enabled:continue
+     candidates=[t for t in self.store.list() if t['status']=='waiting' and bool(t.get('context',{}).get('wincontrol_task'))==wincontrol]
+     self.storage_error=None
+     if not candidates:continue
+     task=candidates[0];self.store.claim(task['id'])
+     if wincontrol:self.wc_current=task['id'];cancel.clear()
+     else:self.current=task['id']
+   except Exception as e:
+    self.storage_failed(e);continue
+   try:self.run_task(task,executor,cancel)
+   except Exception as e:
+    # run_task already tried to mark the task for review; that write failed too.
+    self.unreviewed.add(task['id']);self.storage_failed(e)
+   finally:
+    if wincontrol:self.wc_current=None
+    else:self.current=None
  def loop(self):
   """Production lane: Studio/automation tasks, gated by enabled (Start/Pause/Stop)."""
-  while not self.shutdown.wait(.1):
-   with self.lock:
-    if not self.enabled:continue
-    candidates=[t for t in self.store.list() if t['status']=='waiting' and not t.get('context',{}).get('wincontrol_task')]
-    if not candidates:continue
-    task=candidates[0];self.store.claim(task['id']);self.current=task['id']
-   try:self.run_task(task,self.executor,self.cancel)
-   finally:self.current=None
+  self.lane(False,self.executor,self.cancel,.1)
  def wincontrol_loop(self):
   """WinControl lane: one user task at a time, alongside production."""
-  while not self.shutdown.wait(.2):
-   with self.lock:
-    candidates=[t for t in self.store.list() if t['status']=='waiting' and t.get('context',{}).get('wincontrol_task')]
-    if not candidates:continue
-    task=candidates[0];self.store.claim(task['id']);self.wc_current=task['id'];self.wc_cancel.clear()
-   try:self.run_task(task,self.wc_executor,self.wc_cancel)
-   finally:self.wc_current=None
+  self.lane(True,self.wc_executor,self.wc_cancel,.2)
  def run_task(self,task,executor,cancel):
   tid=task['id']
   try:

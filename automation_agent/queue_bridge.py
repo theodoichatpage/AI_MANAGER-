@@ -6,15 +6,19 @@ from . import fsutil
 # One slow /state poll (1 s timeout) marked the agent offline and paused the project while the agent
 # kept working; only a sustained loss pauses the queue.
 OFFLINE_PAUSE_AFTER=30
+# A failed round (database full or locked, a checkpoint that cannot be written) is retried after this pause;
+# the bridge thread must never die, or MAN stops hearing progress and the end of every run.
+ERROR_RETRY=5
 
 class QueueBridge:
  def __init__(self,queue,agent,clock=time.monotonic):
-  self.queue=queue;self.agent=agent;self.clock=clock;self.offline_since=None;self.stop_event=threading.Event();self.thread=threading.Thread(target=self.loop,daemon=True);self.thread.start()
+  self.queue=queue;self.agent=agent;self.clock=clock;self.offline_since=None;self.error=None;self.stop_event=threading.Event();self.thread=threading.Thread(target=self.loop,daemon=True);self.thread.start()
  def loop(self):
   while not self.stop_event.wait(.5):
    try:
     with self.queue.lock:
      p=next((p for p in self.queue.list() if p['status']=='running' and p.get('execution_mode')=='automation'),None)
+     self.error=None
      if not p:continue
      state=self.agent.snapshot()
      if not state.get('online'):
@@ -41,7 +45,8 @@ class QueueBridge:
       checkpoint={k:task.get(k) for k in ('current_project','current_stage','current_action','target_app','target_window','current_part','current_scene','retry_count','last_successful_action','last_successful_checkpoint','error','updated_at','next_action','status')}
       checkpoint.update(task.get('context',{}));checkpoint['status']=task['status']
       tmp.write_text(json.dumps(checkpoint,ensure_ascii=False,indent=2),encoding='utf8');fsutil.replace_retry(tmp,path)
-   except (ValueError,OSError,RuntimeError):continue
+   except Exception as exc:
+    self.error={'error':str(exc)[:300],'at':time.time()};self.stop_event.wait(ERROR_RETRY)
  def close(self):
   self.stop_event.set();self.thread.join(3)
   if self.thread.is_alive():raise RuntimeError('Queue bridge chưa dừng; không đóng database đang dùng')

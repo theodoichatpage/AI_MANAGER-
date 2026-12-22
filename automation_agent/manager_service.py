@@ -12,7 +12,10 @@ class AutomationService:
   if self.bridge is None:self.bridge=QueueBridge(self.queue_getter(),self.client)
  def reset_bridge(self):
   if self.bridge:self.bridge.close();self.bridge=None
- def snapshot(self):return self.client.snapshot()
+ def snapshot(self):
+  s=self.client.snapshot()
+  # A queue round that failed (database full, checkpoint not writable) is shown next to the Agent's own storage error.
+  return dict(s,bridge_error=self.bridge.error) if self.bridge and self.bridge.error else s
  def control(self,data):
   cmd=data.get('command')
   if cmd=='wincontrol_cancel':
